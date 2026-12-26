@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+<title>Minimal mascot icon</title>
+<rect width="256" height="256" rx="58" fill="#15161c"/>
+<path d="M128 58C84 58 54 92 54 138L50 206L72 190L86 208H170L184 190L206 206L202 138C202 92 172 58 128 58Z" fill="#4fd13c"/>
+<ellipse cx="128" cy="162" rx="52" ry="40" fill="#fdebdc"/>
+<path d="M70 104V146L88 126L100 144L114 122L128 142L144 122L158 144L170 126L186 146V104Z" fill="#4fd13c"/>
+<ellipse cx="106" cy="168" rx="10.500" ry="15" fill="#c62222"/>
+<ellipse cx="150" cy="168" rx="10.500" ry="15" fill="#c62222"/>
+<path d="M50 142A78 78 0 0 1 206 142" fill="none" stroke="#f2f3f5" stroke-width="15" stroke-linecap="round"/>
+<rect x="28" y="130" width="34" height="70" rx="15" fill="#f2f3f5"/>
+<rect x="194" y="130" width="34" height="70" rx="15" fill="#f2f3f5"/>
+</svg>

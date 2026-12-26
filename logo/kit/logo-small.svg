@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+<title>Logo, small-size version</title>
+<rect width="256" height="256" rx="58" fill="#e6f6e2"/>
+<path d="M128 46C76 46 40 86 40 138L36 222L62 202L80 224H176L194 202L220 222L216 138C216 86 180 46 128 46Z" fill="#4fd13c"/>
+<ellipse cx="128" cy="166" rx="60" ry="46" fill="#fdebdc"/>
+<path d="M60 100V148L82 124L96 146L112 120L128 144L146 120L162 146L176 124L196 148V100Z" fill="#4fd13c"/>
+<ellipse cx="102" cy="172" rx="13" ry="18" fill="#c62222"/>
+<ellipse cx="154" cy="172" rx="13" ry="18" fill="#c62222"/>
+<path d="M36 142A92 92 0 0 1 220 142" fill="none" stroke="#262a34" stroke-width="20" stroke-linecap="round"/>
+<rect x="10" y="126" width="44" height="84" rx="18" fill="#262a34"/>
+<rect x="202" y="126" width="44" height="84" rx="18" fill="#262a34"/>
+</svg>

@@ -1,0 +1,7 @@
+/target
+/dist/*.exe
+*.zip
+PuirkleMediaController-Setup.exe
+# Your Discord application ID (read at build time, never committed).
+discord_id.txt
+logo/character-source.webp
