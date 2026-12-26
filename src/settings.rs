@@ -249,9 +249,17 @@ impl Settings {
 
         section(ui, "Screen sharing");
         ui.label("What viewers see when you share your screen or record it (Discord, OBS…). You always see everything yourself.");
-        for (value, label) in crate::capture::MODES {
-            ui.radio_value(&mut self.cfg.screen_share, value.to_string(), label);
+        if !crate::capture::SUPPORTED {
+            ui.label(
+                RichText::new("Not available on Linux: X11 and Wayland do not let an app hide its windows from screen sharing.")
+                    .weak(),
+            );
         }
+        ui.add_enabled_ui(crate::capture::SUPPORTED, |ui| {
+            for (value, label) in crate::capture::MODES {
+                ui.radio_value(&mut self.cfg.screen_share, value.to_string(), label);
+            }
+        });
         ui.label(
             RichText::new(
                 "The music is not changed by this. Discord sends sound only from what you share: share your Entire                  Screen with \"Sound\" on, or share the browser or Puirkle Player window that plays the music.",

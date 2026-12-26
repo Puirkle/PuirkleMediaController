@@ -12,6 +12,7 @@ mod media;
 mod offsets;
 mod settings;
 mod syncmap;
+mod sys;
 mod updater;
 mod overlay;
 mod player;
@@ -194,6 +195,29 @@ struct Shared {
     lyric_source: String,
     overlay: config::Overlay,
     discord: String,
+    /// Hidden with the Show/Hide hotkey (macOS and Linux; Windows hides the
+    /// window itself).
+    hidden: bool,
+}
+
+/// The file that tells the lyrics bar (another process) the controller is hidden.
+#[cfg_attr(windows, allow(dead_code))]
+fn hidden_flag() -> std::path::PathBuf {
+    config::config_path().with_file_name("controller_hidden")
+}
+
+/// True while the controller is hidden with the Show/Hide hotkey.
+pub(crate) fn controller_hidden() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible};
+        FindWindowW(PCWSTR::null(), w!("Puirkle Media Controller"))
+            .map(|window| !IsWindowVisible(window).as_bool())
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    hidden_flag().exists()
 }
 
 fn main() -> eframe::Result {
@@ -393,6 +417,17 @@ fn worker(
         let mut run = |cmd: Command| match cmd {
             Command::Volume(level) => volume::set(&app_id, level),
             Command::ToggleLoop => looping = !looping,
+            Command::ToggleWindow => {
+                if let Ok(mut s) = shared.lock() {
+                    s.hidden = !s.hidden;
+                    if s.hidden {
+                        let _ = std::fs::write(hidden_flag(), "1");
+                    } else {
+                        let _ = std::fs::remove_file(hidden_flag());
+                    }
+                }
+                ctx.request_repaint();
+            }
             Command::LyricsTap => {
                 if let (Some(track), Some(lines)) = (&current, &current_lines) {
                     tap_sync(&mut offsets, &mut sync_map, track, lines);
@@ -488,6 +523,8 @@ struct App {
     settings: Option<settings::Settings>,
     /// The menu of large tiles is showing instead of the controls.
     menu_open: bool,
+    /// Hidden with the Show/Hide hotkey (see `Shared::hidden`).
+    hidden: bool,
 }
 
 impl App {
@@ -509,6 +546,8 @@ impl App {
 
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (tx, rx) = mpsc::channel();
+        // A hidden state left over from the last run does not carry over.
+        let _ = std::fs::remove_file(hidden_flag());
         let hotkeys = hotkeys::Hotkeys::spawn(tx.clone());
         let hotkey_status = hotkeys.status.clone();
         let (worker_shared, ctx) = (shared.clone(), cc.egui_ctx.clone());
@@ -532,6 +571,7 @@ impl App {
             looping: false,
             settings: None,
             menu_open: false,
+            hidden: false,
         }
     }
 
@@ -1191,6 +1231,20 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         capture::refresh(capture::Role::Controller);
+        hotkeys::pump();
+        // Hidden with the hotkey (macOS and Linux): draw nothing and let clicks
+        // through, so the window keeps running and can come back.
+        let hidden = self.shared.lock().map(|s| s.hidden).unwrap_or(false);
+        if hidden != self.hidden {
+            self.hidden = hidden;
+            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(hidden));
+        }
+        if hidden {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |_| {});
+            self.sync_overlay();
+            ctx.request_repaint_after(Duration::from_millis(300));
+            return;
+        }
         let (track, thumb, lines, volume, overlay_cfg, discord) = match self.shared.lock() {
             Ok(s) => (
                 s.track.clone(),
@@ -1616,18 +1670,16 @@ fn clock(seconds: f64) -> String {
 /// egui's built-in font has no Thai/CJK glyphs, which titles and lyrics often
 /// use, so add the Windows system fonts as fallbacks.
 pub(crate) fn install_fonts(ctx: &egui::Context) {
-    let dir = std::env::var_os("WINDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| "C:\\Windows".into())
-        .join("Fonts");
     let mut fonts = egui::FontDefinitions::default();
-    for file in ["segoeui.ttf", "LeelawUI.ttf", "YuGothM.ttc", "malgun.ttf", "msyh.ttc"] {
-        if let Ok(bytes) = std::fs::read(dir.join(file)) {
-            fonts
-                .font_data
-                .insert(file.to_string(), Arc::new(egui::FontData::from_owned(bytes)));
+    for path in sys::font_files() {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        if fonts.font_data.contains_key(&name) {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&path) {
+            fonts.font_data.insert(name.clone(), Arc::new(egui::FontData::from_owned(bytes)));
             for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts.families.entry(family).or_default().push(file.to_string());
+                fonts.families.entry(family).or_default().push(name.clone());
             }
         }
     }

@@ -39,6 +39,8 @@ pub enum Status {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
     pub version: String,
+    /// The release's web page (macOS and Linux update from there).
+    page: String,
     url: String,
     size: u64,
     sha256: Option<String>,
@@ -94,9 +96,14 @@ pub fn check(now: bool) {
     }));
 }
 
-/// Downloads and starts the installer for the available version.
+/// Downloads and starts the installer for the available version. On macOS
+/// and Linux it opens the release page instead, to download the new build.
 pub fn install() {
     let Status::Available(release) = status() else { return };
+    if cfg!(not(windows)) {
+        crate::sys::open(&release.page);
+        return;
+    }
     set(Status::Downloading { version: release.version.clone(), done: 0.0 });
     std::thread::spawn(move || match download(&release) {
         Ok(path) => match std::process::Command::new(&path).arg("--update").spawn() {
@@ -134,11 +141,14 @@ pub(crate) fn latest() -> Result<Option<Release>, String> {
     let asset = body["assets"]
         .as_array()
         .and_then(|assets| assets.iter().find(|a| a["name"].as_str() == Some(ASSET)));
-    let (Some(asset), false) = (asset, version.is_empty()) else {
+    // Windows updates by running the installer, so it needs that file.
+    if version.is_empty() || (cfg!(windows) && asset.is_none()) {
         return Ok(None);
-    };
+    }
+    let asset = asset.cloned().unwrap_or(Value::Null);
     Ok(Some(Release {
         version,
+        page: body["html_url"].as_str().unwrap_or("").to_string(),
         url: asset["browser_download_url"].as_str().unwrap_or("").to_string(),
         size: asset["size"].as_u64().unwrap_or(0),
         sha256: asset["digest"]

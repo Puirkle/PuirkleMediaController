@@ -1,20 +1,17 @@
 //! Keeps the app's windows out of screen sharing and recordings when asked.
 //!
-//! Windows can leave a window out of every capture (Discord screen share,
-//! OBS, the Snipping Tool, recordings) while it stays on your own screen.
-//! A process may only set that on its own windows, so the controller, the
-//! lyrics bar and the floating player (three processes) each call `refresh`
-//! with their role, and it follows the "screen_share" setting.
+//! Windows and macOS can leave a window out of captures (Discord screen
+//! share, OBS, recordings) while it stays on your own screen. A process may
+//! only set that on its own windows, so the controller, the lyrics bar and
+//! the floating player (three processes) each call `refresh` with their role,
+//! and it follows the "screen_share" setting. Linux has no such feature
+//! (neither X11 nor Wayland lets an app hide a window from capture).
 
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime};
 
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
-use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowDisplayAffinity, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-};
+/// Whether this system can hide windows from capture at all.
+pub const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
 
 /// Which of the app's windows this process owns.
 #[derive(Clone, Copy, PartialEq)]
@@ -72,7 +69,15 @@ pub fn refresh(role: Role) {
 /// "OGLDC invisible"), and changing their capture setting makes Windows show
 /// them as big blank windows. A window is also left alone when it already
 /// has the wanted setting.
+#[cfg(windows)]
 fn apply(hide: bool) {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowDisplayAffinity, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    };
+
     unsafe extern "system" fn each(window: HWND, data: LPARAM) -> BOOL {
         let mut pid = 0u32;
         GetWindowThreadProcessId(window, Some(&mut pid));
@@ -96,6 +101,29 @@ fn apply(hide: bool) {
         let _ = EnumWindows(Some(each), LPARAM(hide as isize));
     }
 }
+
+/// macOS: the sharing type of each of this app's windows ("none" keeps a
+/// window out of screen capture). Must run on the main thread, which is where
+/// the controller, the lyrics bar and the player call `refresh`.
+#[cfg(target_os = "macos")]
+fn apply(hide: bool) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSWindowSharingType};
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let wanted = if hide { NSWindowSharingType::None } else { NSWindowSharingType::ReadOnly };
+    let app = NSApplication::sharedApplication(mtm);
+    #[allow(unused_unsafe)]
+    unsafe {
+        for window in app.windows().iter() {
+            if window.sharingType() != wanted {
+                window.setSharingType(wanted);
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn apply(_hide: bool) {}
 
 #[cfg(test)]
 mod tests {

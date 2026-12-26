@@ -8,10 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, pos2, vec2, Color32, FontId, Sense};
-use windows::core::{w, PCWSTR};
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
-};
 
 use crate::config;
 use crate::lyrics::{self, Lines};
@@ -23,6 +19,10 @@ const TITLE: &str = "Puirkle Lyrics";
 struct State {
     track: Option<Track>,
     lines: Option<Lines>,
+    /// False while the bar should not be seen (no lyrics, or the controller
+    /// is hidden). Windows hides the window itself; elsewhere the bar draws
+    /// nothing and lets clicks through.
+    shown: bool,
 }
 
 pub fn run() -> eframe::Result {
@@ -80,15 +80,13 @@ fn worker(state: Arc<Mutex<State>>, ctx: egui::Context) {
             .filter(|_| cfg.lyrics_lookup)
             .and_then(|t| lookup.get(t));
         // Follow the controller: when the Show/Hide hotkey hides it, hide the bar too.
-        let controller_visible = unsafe {
-            FindWindowW(PCWSTR::null(), w!("Puirkle Media Controller"))
-                .map(|window| IsWindowVisible(window).as_bool())
-                .unwrap_or(true)
-        };
-        let show = lines.is_some() && controller_visible;
+        let show = lines.is_some() && !crate::controller_hidden();
         if show != visible {
             visible = show;
+            #[cfg(windows)]
             unsafe {
+                use windows::core::{w, PCWSTR};
+                use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE};
                 if let Ok(window) = FindWindowW(PCWSTR::null(), w!("Puirkle Lyrics")) {
                     let _ = ShowWindow(window, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
                 }
@@ -97,6 +95,7 @@ fn worker(state: Arc<Mutex<State>>, ctx: egui::Context) {
         if let Ok(mut s) = state.lock() {
             s.track = track;
             s.lines = lines;
+            s.shown = show;
         }
         ctx.request_repaint();
         std::thread::sleep(Duration::from_millis(500));
@@ -119,6 +118,8 @@ struct Bar {
     cfg: config::Overlay,
     cfg_stamp: Option<std::time::SystemTime>,
     cfg_loaded: bool,
+    /// Whether the bar currently draws itself (see `State::shown`).
+    shown: bool,
 }
 
 impl Bar {
@@ -139,6 +140,7 @@ impl Bar {
             cfg: config::Overlay::default(),
             cfg_stamp: None,
             cfg_loaded: false,
+            shown: true,
         }
     }
 }
@@ -156,10 +158,23 @@ impl eframe::App for Bar {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         crate::capture::refresh(crate::capture::Role::Lyrics);
-        let (track, lines) = match self.state.lock() {
-            Ok(s) => (s.track.clone(), s.lines.clone()),
+        let (track, lines, shown) = match self.state.lock() {
+            Ok(s) => (s.track.clone(), s.lines.clone(), s.shown),
             Err(_) => return,
         };
+        // Outside Windows the window is never hidden: while it should not be
+        // seen it draws nothing and lets clicks pass through.
+        if cfg!(not(windows)) {
+            if shown != self.shown {
+                self.shown = shown;
+                ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(!shown));
+            }
+            if !shown {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |_| {});
+                ctx.request_repaint_after(Duration::from_millis(300));
+                return;
+            }
+        }
         // Checking the file's timestamp each frame is cheap and makes the
         // settings page's sliders act on the bar immediately.
         let stamp = config::modified();

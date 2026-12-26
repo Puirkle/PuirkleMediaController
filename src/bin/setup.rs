@@ -1,4 +1,4 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! The installer for Puirkle Media Controller, with a real setup window.
 //!
 //! It carries the app inside itself (embedded at build time) and installs it
@@ -7,6 +7,18 @@
 //! shortcuts and an "Add or Remove Programs" entry, and the same program run
 //! with `--uninstall` shows a matching window that removes everything again.
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("The installer is for Windows. On macOS and Linux, run the app from its download.");
+}
+
+#[cfg(windows)]
+fn main() -> eframe::Result {
+    installer::main()
+}
+
+#[cfg(windows)]
+mod installer {
 use std::fs;
 use std::io::Write;
 use std::os::windows::process::CommandExt;
@@ -49,7 +61,7 @@ const ACCENT: Color32 = Color32::from_rgb(124, 140, 255);
 const GOOD: Color32 = Color32::from_rgb(72, 196, 128);
 const DANGER: Color32 = Color32::from_rgb(229, 72, 77);
 
-fn main() -> eframe::Result {
+pub fn main() -> eframe::Result {
     let uninstall = std::env::args().any(|a| a == "--uninstall");
     let auto = !uninstall && std::env::args().any(|a| a == "--update");
     let icon = image::load_from_memory(LOGO)
@@ -869,4 +881,6 @@ fn pick_folder() -> Option<PathBuf> {
         CoTaskMemFree(Some(path.0 as *const _));
         text.map(PathBuf::from)
     }
+}
+
 }

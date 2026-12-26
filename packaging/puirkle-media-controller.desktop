@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Puirkle Media Controller
+Comment=Always-on-top media controller with lyrics and Discord status
+Exec=puirkle-media-controller
+Icon=puirkle-media-controller
+Categories=AudioVideo;Audio;Player;
+Terminal=false

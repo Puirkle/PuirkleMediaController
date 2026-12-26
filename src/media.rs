@@ -1,22 +1,24 @@
-//! Reads "now playing" info from Windows' system media transport controls
-//! (the same source as the volume flyout), so it works for any app that
-//! reports media: browsers playing YouTube, Spotify, VLC, etc.
+//! Reads "now playing" info from the system's media controls, so it works for
+//! any app that reports media: browsers playing YouTube, Spotify, VLC, etc.
+//!
+//! The system part is in `media/<os>.rs` (`Backend`): Windows' media
+//! transport controls, MPRIS on Linux, MediaRemote on macOS. This file holds
+//! what is shared: the track and artwork types and the skip fallback.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use windows::core::Result as WinResult;
-use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSession as Session,
-    GlobalSystemMediaTransportControlsSessionManager as Manager,
-    GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
-};
-use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
+#[cfg_attr(windows, path = "media/windows.rs")]
+#[cfg_attr(target_os = "macos", path = "media/macos.rs")]
+#[cfg_attr(all(unix, not(target_os = "macos")), path = "media/linux.rs")]
+mod backend;
+use backend::Backend;
 
 const THUMB_SIZE: u32 = 256;
 const BLUR_SIZE: u32 = 32;
 const THUMB_REFRESH: Duration = Duration::from_secs(4);
-const MAX_THUMB_BYTES: u64 = 16 * 1024 * 1024;
+/// Artwork larger than this is ignored.
+pub(crate) const MAX_THUMB_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Track {
@@ -82,11 +84,14 @@ pub enum Command {
     ToggleLoop,
     /// "This lyric line starts now": pin the nearest line to this moment.
     LyricsTap,
+    /// Show or hide the controller (sent by the hotkey on macOS and Linux;
+    /// on Windows the hotkey thread does it directly).
+    #[cfg_attr(windows, allow(dead_code))]
+    ToggleWindow,
 }
 
 pub struct MediaReader {
-    manager: Option<Manager>,
-    session: Option<Session>,
+    backend: Backend,
     last: Option<Track>,
     preferred_app: String,
     thumb: Option<Thumb>,
@@ -109,13 +114,12 @@ struct PendingSkip {
 }
 
 /// How long a skip gets to show an effect before the fallback is used.
-const SKIP_CONFIRM: std::time::Duration = std::time::Duration::from_millis(1500);
+const SKIP_CONFIRM: Duration = Duration::from_millis(1500);
 
 impl MediaReader {
     pub fn new() -> Self {
         Self {
-            manager: None,
-            session: None,
+            backend: Backend::new(),
             last: None,
             preferred_app: String::new(),
             thumb: None,
@@ -132,11 +136,11 @@ impl MediaReader {
     }
 
     pub fn poll(&mut self) -> Option<Track> {
-        if self.manager.is_none() {
-            self.manager = Manager::RequestAsync().and_then(|op| op.get()).ok();
-        }
-        self.session = self.manager.as_ref().and_then(|m| self.pick_session(m));
-        let track = self.session.as_ref().and_then(|s| read_track(s).ok());
+        let track = self.backend.poll(&self.preferred_app).map(|mut t| {
+            // YouTube's auto-generated music channels are named "Artist - Topic".
+            t.artist = t.artist.trim_end_matches(" - Topic").to_string();
+            t
+        });
         match &track {
             Some(t) => {
                 self.preferred_app = t.app_id.clone();
@@ -176,7 +180,7 @@ impl MediaReader {
     }
 
     fn fallback(&self, next: bool) {
-        let (Some(s), Some(t)) = (&self.session, &self.last) else { return };
+        let Some(t) = &self.last else { return };
         let target = if next {
             if t.duration <= 1.0 {
                 return;
@@ -185,30 +189,21 @@ impl MediaReader {
         } else {
             0.0
         };
-        let _ = s
-            .TryChangePlaybackPositionAsync((target * 1e7) as i64)
-            .and_then(|op| op.get());
+        self.backend.seek(target);
     }
 
     pub fn run(&mut self, cmd: &Command) {
-        let Some(s) = &self.session else { return };
-        let seek = |secs: f64| {
-            s.TryChangePlaybackPositionAsync((secs.max(0.0) * 1e7) as i64)
-                .and_then(|op| op.get())
-        };
-        let _ = match cmd {
-            Command::TogglePlay => s.TryTogglePlayPauseAsync().and_then(|op| op.get()),
+        if self.last.is_none() {
+            return;
+        }
+        match cmd {
+            Command::TogglePlay => self.backend.toggle(),
             // A single YouTube video (not a playlist) offers no "next track",
-            // so Windows' skip does nothing. Then jump to the very end: the
+            // so the system's skip does nothing. Then jump to the very end: the
             // site's autoplay moves on to the next video, as at a video's end.
             Command::Next | Command::Previous => {
                 let next = matches!(cmd, Command::Next);
-                let sent = self.can_skip(next)
-                    && if next {
-                        s.TrySkipNextAsync().and_then(|op| op.get()).unwrap_or(false)
-                    } else {
-                        s.TrySkipPreviousAsync().and_then(|op| op.get()).unwrap_or(false)
-                    };
+                let sent = self.can_skip(next) && self.backend.skip(next);
                 if sent {
                     // Confirm on the next polls; fall back if nothing changed.
                     self.pending_skip = self.last.as_ref().map(|t| PendingSkip {
@@ -220,56 +215,24 @@ impl MediaReader {
                 } else {
                     self.fallback(next);
                 }
-                return;
             }
-            Command::Seek(secs) => seek(*secs),
-            Command::SeekBy(delta) => match &self.last {
-                Some(t) if t.duration > 0.0 => {
-                    seek((t.live_position() + delta).clamp(0.0, t.duration))
+            Command::Seek(secs) => self.backend.seek(secs.max(0.0)),
+            Command::SeekBy(delta) => {
+                if let Some(t) = self.last.as_ref().filter(|t| t.duration > 0.0) {
+                    self.backend.seek((t.live_position() + delta).clamp(0.0, t.duration));
                 }
-                _ => return,
-            },
-            Command::Volume(_) | Command::LyricsNudge(_) | Command::ToggleLoop | Command::LyricsTap => return,
-        };
+            }
+            Command::Volume(_)
+            | Command::LyricsNudge(_)
+            | Command::ToggleLoop
+            | Command::LyricsTap
+            | Command::ToggleWindow => {}
+        }
     }
 
     /// Whether the app offers a next (or previous) track right now.
     pub fn can_skip(&self, next: bool) -> bool {
-        let Some(s) = &self.session else { return false };
-        s.GetPlaybackInfo()
-            .and_then(|info| info.Controls())
-            .and_then(|c| if next { c.IsNextEnabled() } else { c.IsPreviousEnabled() })
-            .unwrap_or(true)
-    }
-
-    /// Keeps following the app we already show while it is playing, otherwise
-    /// switches to whatever is playing, otherwise stays on the last one.
-    fn pick_session(&self, manager: &Manager) -> Option<Session> {
-        let sessions: Vec<Session> = manager.GetSessions().ok()?.into_iter().collect();
-        let current = manager.GetCurrentSession().ok();
-        let app = |s: &Session| {
-            s.SourceAppUserModelId()
-                .map(|h| h.to_string())
-                .unwrap_or_default()
-        };
-        let playing = |s: &Session| {
-            s.GetPlaybackInfo()
-                .and_then(|i| i.PlaybackStatus())
-                .map(|st| st == Status::Playing)
-                .unwrap_or(false)
-        };
-
-        let preferred = sessions.iter().find(|s| app(s) == self.preferred_app);
-        if let Some(s) = preferred.filter(|s| playing(s)) {
-            return Some(s.clone());
-        }
-        if let Some(s) = current.as_ref().filter(|s| playing(s)) {
-            return Some(s.clone());
-        }
-        if let Some(s) = sessions.iter().find(|s| playing(s)) {
-            return Some(s.clone());
-        }
-        preferred.cloned().or(current).or_else(|| sessions.into_iter().next())
+        self.backend.can_skip(next)
     }
 
     fn refresh_thumb(&mut self, key: &str) {
@@ -284,12 +247,7 @@ impl MediaReader {
         }
         self.thumb_checked = Some(Instant::now());
 
-        let raw = self
-            .session
-            .as_ref()
-            .and_then(|s| s.TryGetMediaPropertiesAsync().ok()?.get().ok()?.Thumbnail().ok())
-            .and_then(|r| read_stream(&r).ok())
-            .unwrap_or_default();
+        let raw = self.backend.artwork();
         if raw == self.thumb_raw {
             return;
         }
@@ -307,81 +265,6 @@ impl MediaReader {
         });
         self.thumb_raw = raw;
     }
-}
-
-fn read_track(session: &Session) -> WinResult<Track> {
-    let props = session.TryGetMediaPropertiesAsync()?.get()?;
-    let playing = session.GetPlaybackInfo()?.PlaybackStatus()? == Status::Playing;
-    let rate = session
-        .GetPlaybackInfo()
-        .and_then(|i| i.PlaybackRate())
-        .and_then(|r| r.Value())
-        .ok()
-        .filter(|r| *r > 0.0)
-        .unwrap_or(1.0);
-
-    let mut position = 0.0;
-    let mut duration = 0.0;
-    if let Ok(tl) = session.GetTimelineProperties() {
-        let secs = |ticks: i64| ticks as f64 / 1e7;
-        let start = tl.StartTime().map(|t| secs(t.Duration)).unwrap_or(0.0);
-        let end = tl.EndTime().map(|t| secs(t.Duration)).unwrap_or(0.0);
-        duration = (end - start).max(0.0);
-        position = tl.Position().map(|t| secs(t.Duration)).unwrap_or(0.0) - start;
-
-        // The reported position is only as fresh as LastUpdatedTime (browsers
-        // update it rarely), so advance it by the time that has passed since.
-        let updated = tl.LastUpdatedTime().map(|t| t.UniversalTime).unwrap_or(0);
-        if playing && updated > 0 {
-            let elapsed = secs(filetime_now() - updated);
-            if elapsed > 0.0 && elapsed < 24.0 * 3600.0 {
-                position += elapsed * rate;
-            }
-        }
-        if duration > 0.0 {
-            position = position.min(duration);
-        }
-        position = position.max(0.0);
-    }
-
-    Ok(Track {
-        title: props.Title()?.to_string(),
-        // YouTube's auto-generated music channels are named "Artist - Topic".
-        artist: props
-            .Artist()
-            .map(|s| s.to_string().trim_end_matches(" - Topic").to_string())
-            .unwrap_or_default(),
-        album: props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default(),
-        app_id: session.SourceAppUserModelId()?.to_string(),
-        playing,
-        position,
-        duration,
-        rate,
-        taken_at: Instant::now(),
-    })
-}
-
-/// Current time as 100 ns ticks since 1601-01-01 (Windows FILETIME).
-fn filetime_now() -> i64 {
-    const UNIX_EPOCH_AS_FILETIME_SECS: i64 = 11_644_473_600;
-    let unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    (unix.as_secs() as i64 + UNIX_EPOCH_AS_FILETIME_SECS) * 10_000_000
-        + (unix.subsec_nanos() / 100) as i64
-}
-
-fn read_stream(reference: &IRandomAccessStreamReference) -> WinResult<Vec<u8>> {
-    let stream = reference.OpenReadAsync()?.get()?;
-    let size = stream.Size()?;
-    if size == 0 || size > MAX_THUMB_BYTES {
-        return Ok(Vec::new());
-    }
-    let reader = DataReader::CreateDataReader(&stream)?;
-    reader.LoadAsync(size as u32)?.get()?;
-    let mut buf = vec![0u8; size as usize];
-    reader.ReadBytes(&mut buf)?;
-    Ok(buf)
 }
 
 /// Decodes artwork into a centre-cropped square of RGBA pixels, a small

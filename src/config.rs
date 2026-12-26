@@ -224,10 +224,7 @@ impl Default for Hotkeys {
 }
 
 pub fn config_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("PuirkleMediaController").join("config.toml")
+    crate::sys::data_root().join("PuirkleMediaController").join("config.toml")
 }
 
 /// Creates the config file when missing and adds newer settings to older files,

@@ -8,26 +8,18 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use windows::Win32::Media::Audio::{
-    eMultimedia, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_LOOPBACK,
-};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
-};
+use crate::sys::command;
 
 use crate::lyrics::{Line, Lines};
 use crate::media::Track;
 use crate::syncmap::{Part, SyncMap};
 
+#[cfg(windows)]
 const ENGINE_URL: &str =
     "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip";
 const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/";
@@ -57,7 +49,6 @@ const IGNORE_BELOW: f64 = 0.6;
 /// `-ml` option) the pieces of two in-sync songs landed within about 0.1 s of
 /// their lines on average, so no correction is applied.
 const RECOGNISER_LEAD: f64 = 0.0;
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Default, Clone)]
 pub struct Input {
@@ -277,7 +268,9 @@ fn at_position(segments: Vec<(f64, String)>, start: f64) -> Vec<(f64, String)> {
 // ---------------------------------------------------------------- capture
 
 /// Records what the default output device is playing ("loopback"), as 16 kHz
-/// mono. A background thread polls Windows for audio until this is dropped.
+/// mono. A background thread records until this is dropped: WASAPI loopback
+/// on Windows, the output's monitor through `parec` on Linux, and a loopback
+/// device (BlackHole and the like) on macOS.
 struct Capture {
     key: String,
     /// Song position at the first recorded sample, once audio has arrived.
@@ -289,12 +282,13 @@ struct Capture {
 
 impl Capture {
     fn start(key: String) -> Result<Self, String> {
+        check_recording()?;
         let samples: Arc<Mutex<Vec<f32>>> = Arc::default();
         let broken = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let (sink, failed, halt) = (samples.clone(), broken.clone(), stop.clone());
         std::thread::spawn(move || {
-            if unsafe { record(&sink, &halt) }.is_err() {
+            if record(&sink, &halt).is_err() {
                 failed.store(true, Ordering::Relaxed);
             }
         });
@@ -322,8 +316,27 @@ impl Drop for Capture {
     }
 }
 
+#[cfg(windows)]
+fn check_recording() -> Result<(), String> {
+    Ok(())
+}
+
 /// Loopback-records the default playback device into `sink` until `stop`.
-unsafe fn record(sink: &Mutex<Vec<f32>>, stop: &AtomicBool) -> windows::core::Result<()> {
+#[cfg(windows)]
+fn record(sink: &Mutex<Vec<f32>>, stop: &AtomicBool) -> windows::core::Result<()> {
+    unsafe { record_windows(sink, stop) }
+}
+
+#[cfg(windows)]
+unsafe fn record_windows(sink: &Mutex<Vec<f32>>, stop: &AtomicBool) -> windows::core::Result<()> {
+    use windows::Win32::Media::Audio::{
+        eMultimedia, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
+        MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_LOOPBACK,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
@@ -387,6 +400,129 @@ unsafe fn record(sink: &Mutex<Vec<f32>>, stop: &AtomicBool) -> windows::core::Re
     Ok(())
 }
 
+/// Linux: needs `parec` (PulseAudio's recorder, also used by PipeWire).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn check_recording() -> Result<(), String> {
+    match command("parec").arg("--version").output() {
+        Ok(_) => Ok(()),
+        Err(_) => Err("install \"pulseaudio-utils\" (it provides parec), which records what is playing".into()),
+    }
+}
+
+/// Linux: records the default output's monitor as 16 kHz mono with `parec`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn record(sink: &Mutex<Vec<f32>>, stop: &AtomicBool) -> Result<(), String> {
+    let mut child = command("parec")
+        .args(["--device=@DEFAULT_MONITOR@", "--format=s16le", "--rate=16000", "--channels=1", "--latency-msec=100"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut out = child.stdout.take().ok_or("no audio stream")?;
+    let mut buffer = [0u8; 3200];
+    let mut carry: Option<u8> = None;
+    let result = loop {
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
+        }
+        let n = match out.read(&mut buffer) {
+            Ok(0) => break Err("the recorder stopped".to_string()),
+            Ok(n) => n,
+            Err(e) => break Err(e.to_string()),
+        };
+        let mut bytes: Vec<u8> = carry.take().into_iter().collect();
+        bytes.extend_from_slice(&buffer[..n]);
+        if bytes.len() % 2 == 1 {
+            carry = bytes.pop();
+        }
+        if let Ok(mut samples) = sink.lock() {
+            samples.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0));
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+/// macOS cannot record what is playing directly; it needs a loopback audio
+/// device such as BlackHole, set up as part of the output.
+#[cfg(target_os = "macos")]
+fn loopback_device() -> Option<cpal::Device> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    cpal::default_host().input_devices().ok()?.find(|device| {
+        let name = device.name().unwrap_or_default().to_lowercase();
+        ["blackhole", "loopback", "soundflower", "background music"].iter().any(|n| name.contains(n))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn check_recording() -> Result<(), String> {
+    loopback_device().map(|_| ()).ok_or_else(|| {
+        "macOS needs a loopback audio device: install BlackHole (brew install blackhole-2ch) and \
+         add it to a Multi-Output Device with your speakers"
+            .to_string()
+    })
+}
+
+/// macOS: records the loopback device as 16 kHz mono.
+#[cfg(target_os = "macos")]
+fn record(sink: &Arc<Mutex<Vec<f32>>>, stop: &AtomicBool) -> Result<(), String> {
+    use cpal::traits::{DeviceTrait, StreamTrait};
+    let device = loopback_device().ok_or("no loopback device")?;
+    let config = device.default_input_config().map_err(|e| e.to_string())?;
+    let channels = config.channels().max(1) as usize;
+    let rate = config.sample_rate().0.max(1);
+    let downmix = Arc::new(Mutex::new((0.0f32, 0u32, 0u32)));
+    let push = {
+        let downmix = downmix.clone();
+        move |frames: &mut dyn Iterator<Item = f32>, sink: &Mutex<Vec<f32>>| {
+            let (Ok(mut state), Ok(mut out)) = (downmix.lock(), sink.lock()) else { return };
+            let (sum, count, phase) = &mut *state;
+            let mut frame = Vec::with_capacity(channels);
+            for value in frames {
+                frame.push(value);
+                if frame.len() < channels {
+                    continue;
+                }
+                *sum += frame.iter().sum::<f32>() / channels as f32;
+                frame.clear();
+                *count += 1;
+                *phase += SAMPLE_RATE;
+                if *phase >= rate {
+                    *phase -= rate;
+                    out.push(*sum / *count as f32);
+                    *sum = 0.0;
+                    *count = 0;
+                }
+            }
+        }
+    };
+    let error = |e: cpal::StreamError| eprintln!("audio capture: {e}");
+    let out = sink.clone();
+    let stream = match config.sample_format() {
+        cpal::SampleFormat::F32 => device.build_input_stream(
+            &config.into(),
+            move |data: &[f32], _: &_| push(&mut data.iter().copied(), &out),
+            error,
+            None,
+        ),
+        cpal::SampleFormat::I16 => device.build_input_stream(
+            &config.into(),
+            move |data: &[i16], _: &_| push(&mut data.iter().map(|v| *v as f32 / 32768.0), &out),
+            error,
+            None,
+        ),
+        other => return Err(format!("unsupported audio format {other:?}")),
+    }
+    .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(stream);
+    Ok(())
+}
+
 // ----------------------------------------------------------------- engine
 
 struct Files {
@@ -404,17 +540,27 @@ fn ensure_files(model: &str, say: &dyn Fn(String)) -> Result<Files, String> {
     let dir = folder();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
+    #[cfg(not(windows))]
+    let engine = installed_engine().ok_or_else(|| {
+        if cfg!(target_os = "macos") {
+            "install the speech engine first: brew install whisper-cpp".to_string()
+        } else {
+            "install the speech engine first: whisper.cpp's whisper-cli (your package manager's whisper-cpp, \
+             or build it from github.com/ggml-org/whisper.cpp)"
+                .to_string()
+        }
+    })?;
+    #[cfg(windows)]
     let engine = match find_engine(&dir) {
         Some(found) => found,
         None => {
             let zip = dir.join("whisper-bin-x64.zip");
             download(ENGINE_URL, &zip, say, "speech engine")?;
-            let unpacked = Command::new("tar")
+            let unpacked = command("tar")
                 .arg("-xf")
                 .arg(&zip)
                 .arg("-C")
                 .arg(&dir)
-                .creation_flags(CREATE_NO_WINDOW)
                 .status()
                 .map_err(|e| e.to_string())?;
             let _ = std::fs::remove_file(&zip);
@@ -437,6 +583,24 @@ fn ensure_files(model: &str, say: &dyn Fn(String)) -> Result<Files, String> {
     Ok(Files { engine, model })
 }
 
+/// macOS and Linux: whisper.cpp's command-line program, wherever the
+/// package manager put it.
+#[cfg(not(windows))]
+fn installed_engine() -> Option<PathBuf> {
+    let names = ["whisper-cli", "whisper-cpp", "whisper.cpp"];
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".local/bin"));
+    }
+    dirs.iter()
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|path| path.is_file())
+}
+
+#[cfg(windows)]
 fn find_engine(dir: &Path) -> Option<PathBuf> {
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
@@ -510,7 +674,7 @@ fn transcribe_with(
     write_wav(&wav, &loud).map_err(|e| e.to_string())?;
 
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8) / 2 + 2);
-    let output = Command::new(&files.engine)
+    let output = command(&files.engine)
         .arg("-m").arg(&files.model)
         .arg("-f").arg(&wav)
         .arg("-l").arg(language)
@@ -519,7 +683,6 @@ fn transcribe_with(
         .arg("-of").arg(&base)
         .arg("-np")
         .args(extra)
-        .creation_flags(CREATE_NO_WINDOW)
         .output();
     let _ = std::fs::remove_file(&wav);
     let output = output.map_err(|e| e.to_string())?;

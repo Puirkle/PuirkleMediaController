@@ -10,10 +10,6 @@ use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::{Icon, ResizeDirection, WindowBuilder};
-use windows::core::{w, PCWSTR};
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW,
-};
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
 const TITLE: &str = "Puirkle Player";
@@ -28,6 +24,9 @@ enum Action {
     State,
     Close,
     Open(String),
+    /// Show or hide the window (sent by the controller on macOS and Linux).
+    #[cfg_attr(windows, allow(dead_code))]
+    ToggleVisible,
 }
 
 /// Where the window was and how it was set up, kept between runs.
@@ -70,7 +69,12 @@ fn save_place(place: &Place) {
 
 /// Shows or hides the player if it is running (it keeps playing while
 /// hidden), otherwise starts it.
+#[cfg(windows)]
 pub fn toggle() {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW,
+    };
     unsafe {
         if let Ok(window) = FindWindowW(PCWSTR::null(), w!("Puirkle Player")) {
             if !window.is_invalid() {
@@ -87,6 +91,44 @@ pub fn toggle() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).arg("--player").spawn();
     }
+}
+
+/// macOS and Linux: the controller keeps the player it started and asks it to
+/// show or hide through its standard input; a closed player is started again.
+#[cfg(not(windows))]
+pub fn toggle() {
+    use std::io::Write;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
+    static PLAYER: Mutex<Option<Child>> = Mutex::new(None);
+
+    let Ok(mut player) = PLAYER.lock() else { return };
+    if let Some(child) = player.as_mut() {
+        if matches!(child.try_wait(), Ok(None)) {
+            if let Some(stdin) = child.stdin.as_mut() {
+                if stdin.write_all(b"toggle\n").and_then(|_| stdin.flush()).is_ok() {
+                    return;
+                }
+            }
+        }
+    }
+    *player = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Command::new(exe).arg("--player").stdin(Stdio::piped()).spawn().ok());
+}
+
+/// macOS and Linux: listens for "toggle" from the controller (see `toggle`).
+#[cfg(not(windows))]
+fn listen_for_toggle(proxy: tao::event_loop::EventLoopProxy<Action>) {
+    use std::io::BufRead;
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if line.trim() == "toggle" && proxy.send_event(Action::ToggleVisible).is_err() {
+                break;
+            }
+        }
+    });
 }
 
 fn escape(text: &str) -> String {
@@ -178,7 +220,24 @@ pub fn run(start: Option<String>) {
         Some(url) => view.with_url(url),
         None => view.with_html(home_html()),
     };
-    let view = match view.build(&window) {
+    #[cfg(not(target_os = "linux"))]
+    let view = view.build(&window);
+    // Linux: the web view (WebKitGTK) goes into the window's GTK box.
+    #[cfg(target_os = "linux")]
+    let view = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        match window.default_vbox() {
+            Some(vbox) => view.build_gtk(vbox),
+            None => {
+                eprintln!("Could not start the web view: the window has no GTK box");
+                return;
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    listen_for_toggle(event_loop.create_proxy());
+    let view = match view {
         Ok(view) => view,
         Err(error) => {
             eprintln!("Could not start the web view: {error}");
@@ -212,6 +271,13 @@ pub fn run(start: Option<String>) {
                     let _ = window.drag_resize_window(ResizeDirection::SouthEast);
                 }
                 Action::State => {}
+                Action::ToggleVisible => {
+                    let show = !window.is_visible();
+                    window.set_visible(show);
+                    if show {
+                        window.set_focus();
+                    }
+                }
                 Action::Close => close = true,
             },
             _ => return,
