@@ -21,7 +21,35 @@ controls.
 ## Download
 
 Get the latest version from
-[Releases](https://github.com/Puirkle/PuirkleMediaController/releases).
+[Releases](https://github.com/Puirkle/PuirkleMediaController/releases):
+
+| System | File |
+| --- | --- |
+| Windows 10/11 | `PuirkleMediaController-Setup.exe` (installer, updates itself) or `PuirkleMediaController.zip` (portable) |
+| macOS 11+ (Apple Silicon and Intel) | `PuirkleMediaController-macos.zip` |
+| Linux (x86_64) | `PuirkleMediaController-linux-x86_64.tar.gz` |
+
+The apps are not code-signed, so the system warns the first time:
+
+- **Windows**: SmartScreen → *More info* → *Run anyway*.
+- **macOS**: unzip, move the app to Applications, then right-click it →
+  *Open* → *Open*. (Or run `xattr -cr "/Applications/Puirkle Media Controller.app"`.)
+- **Linux**: unpack and run `./install-linux.sh` to add it to your app menu,
+  or start `./puirkle-media-controller` directly. It needs WebKitGTK 4.1 for
+  the floating player (`libwebkit2gtk-4.1-0`, installed with most desktops).
+
+### What works where
+
+| Feature | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| Controller, lyrics, lyrics bar, Discord | ✓ | ✓ | ✓ |
+| Reads what is playing | any app | any app (Now Playing) | apps with MPRIS (browsers, Spotify, VLC…) |
+| Volume | per app | system | per app (PulseAudio / PipeWire) |
+| Global hotkeys | ✓ | ✓ (asks for Accessibility permission) | X11 / XWayland only |
+| Floating player | ✓ | ✓ | ✓ |
+| Hide windows from screen sharing | ✓ | ✓ | not possible on Linux |
+| Automatic lyric sync | built in | needs [BlackHole](https://github.com/ExistentialAudio/BlackHole) and `brew install whisper-cpp` | needs `parec` (pulseaudio-utils) and whisper.cpp's `whisper-cli` |
+| Updates | one click | opens the download page | opens the download page |
 
 ## Build from source
 

@@ -92,9 +92,9 @@ impl Hotkeys {
 
 /// Applies queued hotkey changes. Call on the UI thread, every frame.
 pub fn pump() {
-    MAIN.with(|main| {
-        let mut main = main.borrow_mut();
-        let Some(main) = main.as_mut() else { return };
+    MAIN.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(main) = guard.as_mut() else { return };
         let Some(cfg) = main.updates.try_iter().last() else { return };
         let _ = main.manager.unregister_all(&main.registered);
         main.registered.clear();
@@ -126,7 +126,7 @@ pub fn pump() {
         }
         if let Ok(mut status) = main.status.lock() {
             *status = lines;
-        }
+        };
     });
 }
 
@@ -141,7 +141,7 @@ fn parse(text: &str) -> Option<(Modifiers, Code)> {
             "ctrl" | "control" => mods |= Modifiers::CONTROL,
             "alt" | "option" => mods |= Modifiers::ALT,
             "shift" => mods |= Modifiers::SHIFT,
-            "win" | "super" | "cmd" | "command" => mods |= Modifiers::SUPER,
+            "win" | "super" | "cmd" | "command" => mods |= Modifiers::META,
             other => {
                 if key.is_some() {
                     return None;
